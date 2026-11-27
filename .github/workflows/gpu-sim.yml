@@ -1,0 +1,96 @@
+name: GPU Simulator
+
+# Optional, non-required check. The hosted runners have no GPU, so ci.yml builds
+# with CPB_ENABLE_CUDA=OFF. This job builds the CUDA path and runs the
+# correctness ctest on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim), so the CPU-vs-CUDA comparisons
+# in tests/correctness_tests.cpp run on a device. A simulator cannot reproduce
+# hardware-specific behavior or timing, so it complements real-GPU testing and
+# does not replace it.
+#
+# Without a device the test prints a skip line and still passes, and a
+# wrong-architecture run can print a VirtualGPU error and still exit 0, so the
+# job also checks the output and the simulator's kernel launch counters.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  correctness:
+    name: Correctness (CUDA 13.0 and simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      # 90-virtual embeds PTX only, which the simulator runs, and the simulator
+      # needs a shared CUDA runtime.
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCPB_ENABLE_CUDA=ON \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build
+        run: cmake --build build --parallel 3 --target cpb_correctness_tests
+
+      # This is the binary behind the `correctness` ctest, run directly so that
+      # its stdout and the simulator's stderr stay separate.
+      - name: Run the correctness test
+        run: |
+          set +e
+          vgpu run --counters ./build/cpb_correctness_tests > test.out 2> test.err
+          status=$?
+          set -e
+          echo "--- stdout"; cat test.out
+          # the counter blocks go to stderr, one [vgpu][counters] line per launch
+          # followed by lines indented by four spaces; keep the test's own stderr
+          grep -vE '^\[vgpu\]|^    ' test.err > test-stderr.log || true
+          echo "--- test stderr"; cat test-stderr.log
+          grep -F "[vgpu][counters]" test.err > counters.log || true
+          test "$status" -eq 0
+          if grep -nE "skipping CUDA comparisons|Built without CUDA" test.out \
+             || grep -nE "VirtualGPU error|no CUDA-capable|no device" test.out test.err \
+             || [ -s test-stderr.log ]; then
+            echo "::error::the run reported a skip, a device problem or a mismatch"; exit 1
+          fi
+          grep -qx "All correctness tests passed" test.out
+          # every kernel in src/cuda_primitives.cu must have run on the device
+          for k in vector_add vector_mul bit_reverse twiddle ntt_stage scale \
+                   merkle_leaf merkle_parent kyber_bit_reverse kyber_twiddle \
+                   kyber_ntt_stage kyber_pointwise_mul kyber_scale \
+                   kyber_batched_bit_reverse kyber_batched_ntt_stage \
+                   kyber_batched_pointwise_mul kyber_batched_scale \
+                   p2_leaf p2_parent; do
+            n=$(grep -cE "[0-9]${k}_kernelE" counters.log || true)
+            echo "${k}_kernel: $n launches"
+            test "$n" -gt 0 || { echo "::error::no launch of ${k}_kernel"; exit 1; }
+          done
+          launches=$(wc -l < counters.log)
+          echo "kernel launches recorded by the simulator: $launches"
+          test "$launches" -eq 400
